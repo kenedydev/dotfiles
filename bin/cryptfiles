@@ -2,12 +2,12 @@
 """Open, close and mirror the LUKS volumes holding the encrypted files.
 
 Configuration comes entirely from environment variables, one set per volume
-role, 'main' and 'backup':
+role, 'main', 'backup' and 'external':
 
   CRYPTFILES_MAIN_UUID  (required) UUID of the LUKS block device
   CRYPTFILES_MAIN_KEY   (optional) key file to unlock LUKS, prompts if unset
 
-(same set for CRYPTFILES_BACKUP_*)
+(same set for CRYPTFILES_BACKUP_* and CRYPTFILES_EXTERNAL_*)
 
 The block device path is derived from the UUID, so it survives the disks being
 renumbered between boots. The UUID also identifies a volume: an open mapper is
@@ -16,6 +16,7 @@ only trusted while it is backed by the expected block.
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
@@ -37,7 +38,8 @@ KEEP_WEEKLY = 7
 
 CRYPTSETUP_FLAGS = ("--allow-discards", "--perf-no_read_workqueue", "--perf-no_write_workqueue")
 
-ROLES = ("main", "backup")
+DESTINATIONS = ("backup", "external")
+ROLES = ("main", *DESTINATIONS)
 TARGETS = (*ROLES, "all")
 
 SCRIPT_NAME = Path(__file__).name
@@ -45,6 +47,10 @@ SCRIPT_NAME = Path(__file__).name
 
 class Error(Exception):
     """An expected failure, reported to the user without a traceback."""
+
+
+class Missing(Error):
+    pass
 
 
 @dataclass
@@ -80,7 +86,12 @@ def load_volume(role):
     variable = f"CRYPTFILES_{role.upper()}_UUID"
     uuid = os.environ.get(variable, "")
     if not uuid:
-        raise Error(f"required variable '{variable}' is not set")
+        volume = Volume(role, uuid, "")
+        if volume.device.exists() or volume.mountpoint.is_mount():
+            raise Error(f"required variable '{variable}' is not set while '{role}' is still open or mounted")
+        raise Missing(f"required variable '{variable}' is not set")
+    if not re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", uuid, re.IGNORECASE):
+        raise Error(f"variable '{variable}' is not a UUID: {uuid}")
     return Volume(role, uuid, os.environ.get(f"CRYPTFILES_{role.upper()}_KEY", ""))
 
 
@@ -168,7 +179,8 @@ def open_volume(volume):
 
     block = resolve_block(volume.uuid)
     if block is None:
-        raise Error(f"no block device holds the UUID {volume.uuid} of '{volume.role}'")
+        error = Error if volume.device.exists() else Missing
+        raise error(f"no block device holds the UUID {volume.uuid} of '{volume.role}'")
 
     if not is_empty(volume.mountpoint):
         raise Error(f"{volume.mountpoint} is not empty or could not be inspected; refusing to mount over it")
@@ -207,6 +219,9 @@ def close_volume(volume):
 
 def sync(source, destination, dry_run):
     """Mirror source onto destination, returning True if anything changed."""
+    check_mount(source, SUBVOL_FILES)
+    check_mount(destination, SUBVOL_FILES)
+
     if all(entry.name == SNAP_MOUNT for entry in source.mountpoint.iterdir()):
         raise Error(f"{source.mountpoint} holds no files, refusing to sync onto '{destination.role}'")
 
@@ -271,22 +286,26 @@ def prune(volume, now):
             run("sudo", "btrfs", "subvolume", "delete", str(path))
 
 
-def each_volume(roles, action):
-    """Apply the action to every role, continuing past a failing one."""
+def each_volume(roles, action, skip_missing=False):
+    """Apply the action to every role, continuing past a failing one, and past a missing one if skip_missing."""
     failed = False
     for role in roles:
         try:
             action(load_volume(role))
         except Error as error:
+            if skip_missing and isinstance(error, Missing):
+                print(f"{SCRIPT_NAME}: skipping '{role}': {error}", file=sys.stderr)
+                continue
             print(f"{SCRIPT_NAME}: {error}", file=sys.stderr)
             failed = True
     if failed:
         raise SystemExit(1)
 
 
-def mirror(commit):
-    """Mirror main onto backup, then snapshot and prune both volumes."""
-    volumes = [load_volume(role) for role in ROLES]
+def mirror(destination, commit):
+    """Mirror main onto the destination, then snapshot and prune both volumes."""
+    roles = ("main", destination)
+    volumes = [load_volume(role) for role in roles]
     for volume in volumes:
         open_volume(volume)
 
@@ -301,12 +320,12 @@ def mirror(commit):
     # An unchanged mirror matches the snapshots already taken, and a dry run
     # wrote nothing, so neither has anything worth snapshotting.
     if not changed:
-        print(f"{SCRIPT_NAME}: backup already matches main, no snapshot needed")
+        print(f"{SCRIPT_NAME}: {destination} already matches main, no snapshot needed")
         return
 
     now = int(time.time())
     name = f"{SNAP_PREFIX}_{local_time(now):%Y%m%d_%H%M%S}_{now}"
-    each_volume(ROLES, lambda volume: (snapshot(volume, name), prune(volume, now)))
+    each_volume(roles, lambda volume: (snapshot(volume, name), prune(volume, now)))
 
 
 def parse_arguments():
@@ -320,17 +339,39 @@ def parse_arguments():
     commands = parser.add_subparsers(dest="command", required=True)
 
     open_command = commands.add_parser("open", help="unlock and mount a volume")
-    open_command.add_argument("target", nargs="?", default="main", choices=TARGETS, help="default: main")
+    open_command.add_argument(
+        "target",
+        nargs="?",
+        default="main",
+        choices=TARGETS,
+        help="default: main; all skips volumes not configured or not plugged in",
+    )
 
     close_command = commands.add_parser("close", help="unmount and lock a volume")
-    close_command.add_argument("target", nargs="?", default="all", choices=TARGETS, help="default: all")
+    close_command.add_argument(
+        "target", nargs="?", default="all", choices=TARGETS, help="default: all, which skips volumes not configured"
+    )
 
-    mirror_command = commands.add_parser("mirror", help="mirror main onto backup, then snapshot both")
+    mirror_command = commands.add_parser("mirror", help="mirror main onto backup or external, then snapshot both")
+    mirror_command.add_argument(
+        "destination",
+        nargs="?",
+        default="backup",
+        choices=(*DESTINATIONS, "commit"),
+        metavar="{" + ",".join(DESTINATIONS) + "}",
+        help="default: backup",
+    )
     mirror_command.add_argument(
         "commit", nargs="?", choices=("commit",), help="apply the changes instead of simulating them"
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    # argparse fills optional positionals in order, so a lone 'commit' lands in destination
+    if args.command == "mirror" and args.destination == "commit":
+        if args.commit:
+            mirror_command.error("unrecognized arguments: commit")
+        args.destination, args.commit = "backup", "commit"
+    return args
 
 
 def main():
@@ -340,10 +381,10 @@ def main():
     args = parse_arguments()
 
     if args.command == "mirror":
-        mirror(args.commit == "commit")
+        mirror(args.destination, args.commit == "commit")
     else:
         roles = ROLES if args.target == "all" else (args.target,)
-        each_volume(roles, open_volume if args.command == "open" else close_volume)
+        each_volume(roles, open_volume if args.command == "open" else close_volume, skip_missing=args.target == "all")
 
 
 if __name__ == "__main__":

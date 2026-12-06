@@ -100,12 +100,13 @@ sudo systemctl enable rootsnap.service
 
 ## Encrypted files (`bin/cryptfiles`)
 
-`cryptfiles` opens, closes and mirrors the two LUKS volumes holding the encrypted files: `main`, the one in daily use, and `backup`, its mirror. Each holds a Btrfs filesystem with two subvolumes, `@files` for the files and `@snapshots` for the read-only snapshots taken after each mirror.
+`cryptfiles` opens, closes and mirrors the LUKS volumes holding the encrypted files: `main`, the one in daily use; `backup`, its mirror; and `external`, a second mirror on a removable disk. Each holds a Btrfs filesystem with two subvolumes, `@files` for the files and `@snapshots` for the read-only snapshots taken after each mirror. `mirror` copies `main` onto `backup` unless `external` is named.
 
-| Role     | Mapper              | Mounted at            | Snapshots at                     |
-| -------- | ------------------- | --------------------- | -------------------------------- |
-| `main`   | `cryptfiles_main`   | `~/cryptfiles_main`   | `~/cryptfiles_main/.snapshots`   |
-| `backup` | `cryptfiles_backup` | `~/cryptfiles_backup` | `~/cryptfiles_backup/.snapshots` |
+| Role       | Mapper                | Mounted at              | Snapshots at                       |
+| ---------- | --------------------- | ----------------------- | ---------------------------------- |
+| `main`     | `cryptfiles_main`     | `~/cryptfiles_main`     | `~/cryptfiles_main/.snapshots`     |
+| `backup`   | `cryptfiles_backup`   | `~/cryptfiles_backup`   | `~/cryptfiles_backup/.snapshots`   |
+| `external` | `cryptfiles_external` | `~/cryptfiles_external` | `~/cryptfiles_external/.snapshots` |
 
 **Requires:** Python ≥ 3.9, `cryptsetup`, `btrfs-progs`, `rsync` and `util-linux`. Must run as your own user, not as root, since it calls `sudo` per command. The volumes must already exist, formatted as Btrfs with the `@files` and `@snapshots` subvolumes.
 
@@ -118,7 +119,7 @@ mkdir -p ~/.local/bin
 ln -sf ~/dotfiles/bin/cryptfiles ~/.local/bin/cryptfiles
 ```
 
-Each role is configured by two environment variables, where `<ROLE>` is `MAIN` or `BACKUP`. Export them from your shell profile (or from a private, uncommitted file that it sources):
+Each role is configured by two environment variables, where `<ROLE>` is `MAIN`, `BACKUP` or `EXTERNAL`. Export them from your shell profile (or from a private, uncommitted file that it sources):
 
 | Variable                 | Required | Purpose                                                  |
 | ------------------------ | -------- | -------------------------------------------------------- |

@@ -225,7 +225,7 @@ def sync(source, destination, dry_run):
     if all(entry.name == SNAP_MOUNT for entry in source.mountpoint.iterdir()):
         raise Error(f"{source.mountpoint} holds no files, refusing to sync onto '{destination.role}'")
 
-    command = ["sudo", "rsync", "--archive", "--human-readable", "--verbose", "--delete"]
+    command = ["sudo", "rsync", "--archive", "--human-readable", "--verbose", "--itemize-changes", "--delete"]
     command += ["--dry-run"] if dry_run else []
     command += [f"--exclude=/{SNAP_MOUNT}/", f"{source.mountpoint}/", f"{destination.mountpoint}/"]
 

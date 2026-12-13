@@ -17,6 +17,7 @@ only trusted while it is backed by the expected block.
 import argparse
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -30,6 +31,9 @@ SUBVOL_SNAP = "@snapshots"
 
 SNAP_MOUNT = ".snapshots"
 SNAP_PREFIX = "cryptfiles"
+SNAP_PATTERN = re.compile(rf"{SNAP_PREFIX}_\d{{8}}_\d{{6}}_(\d{{10}})")
+
+CHANGE_PREFIX = "change: "
 
 # Retention policy: the most recent N snapshots, then 1 per day, then 1 per week
 KEEP_LATEST = 7
@@ -140,9 +144,15 @@ def check_mount(volume, subvol):
 
 
 def is_empty(path):
-    """True when the path is missing or is an empty directory."""
-    if not path.exists():
+    """True when the path is missing or is an empty directory, not a symlink to one."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
         return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(mode):
+        return False
     try:
         return not any(path.iterdir())
     except OSError:
@@ -156,6 +166,9 @@ def mount_subvol(volume, subvol):
         check_mount(volume, subvol)
         return
 
+    if not is_empty(path):
+        raise Error(f"{path} is not an empty directory or could not be inspected; refusing to mount over it")
+
     # Create the mountpoint as the user so it belongs to whoever owns the parent
     # directory, escalating only when that is not allowed.
     try:
@@ -164,6 +177,7 @@ def mount_subvol(volume, subvol):
         run("sudo", "mkdir", "-p", str(path))
 
     run("sudo", "mount", "-o", f"subvol={subvol}", str(volume.device), str(path))
+    check_mount(volume, subvol)
 
 
 def open_volume(volume):
@@ -183,18 +197,38 @@ def open_volume(volume):
         raise error(f"no block device holds the UUID {volume.uuid} of '{volume.role}'")
 
     if not is_empty(volume.mountpoint):
-        raise Error(f"{volume.mountpoint} is not empty or could not be inspected; refusing to mount over it")
+        raise Error(
+            f"{volume.mountpoint} is not an empty directory or could not be inspected; refusing to mount over it"
+        )
 
-    key = ("--key-file", volume.key) if volume.key else ()
-    try:
+    unlocked = not volume.device.exists()
+    if unlocked:
+        key = ("--key-file", volume.key) if volume.key else ()
         run("sudo", "cryptsetup", *CRYPTSETUP_FLAGS, "open", str(block), volume.mapper, *key)
+    else:
+        check_mapper(volume)
+
+    try:
         mount_subvol(volume, SUBVOL_FILES)
         mount_subvol(volume, SUBVOL_SNAP)
     except Error:
         print(f"{SCRIPT_NAME}: failed to open '{volume.role}', rolling back", file=sys.stderr)
         with suppress(Error):
-            close_volume(volume)
+            if unlocked:
+                close_volume(volume)
+            else:
+                unmount_volume(volume)
         raise
+
+
+def unmount_volume(volume):
+    """Unmount both subvolumes, each only once confirmed to be the volume's own."""
+    if volume.mountpoint.is_mount():
+        check_mount(volume, SUBVOL_FILES)
+        if volume.snapdir.is_mount():
+            check_mount(volume, SUBVOL_SNAP)
+            run("sudo", "umount", str(volume.snapdir))
+        run("sudo", "umount", str(volume.mountpoint))
 
 
 def close_volume(volume):
@@ -205,16 +239,29 @@ def close_volume(volume):
     if not volume.device.exists():
         return
 
-    if volume.mountpoint.is_mount():
-        check_mount(volume, SUBVOL_FILES)
-        if volume.snapdir.is_mount():
-            check_mount(volume, SUBVOL_SNAP)
-            run("sudo", "umount", str(volume.snapdir))
-        run("sudo", "umount", str(volume.mountpoint))
-
+    unmount_volume(volume)
     check_mapper(volume)
 
     run("sudo", "cryptsetup", "close", volume.mapper)
+
+
+def rsync(source, destination, dry_run, echo=True):
+    """Mirror the source directory onto the destination, returning True if anything changed."""
+    command = ["sudo", "rsync", "--archive", "--human-readable", "--verbose", "--delete", "--modify-window=-1"]
+    command += [f"--out-format={CHANGE_PREFIX}%i %n%L"]
+    command += ["--dry-run"] if dry_run else []
+    command += [f"--exclude=/{SNAP_MOUNT}/", f"{source}/", f"{destination}/"]
+
+    changed = False
+    with subprocess.Popen(command, text=True, stdout=subprocess.PIPE) as process:
+        for line in process.stdout:
+            changed |= line.startswith(CHANGE_PREFIX)
+            if echo:
+                print(line.removeprefix(CHANGE_PREFIX), end="")
+    if process.returncode != 0:
+        raise Error(f"rsync failed while mirroring {source} onto {destination}")
+
+    return changed
 
 
 def sync(source, destination, dry_run):
@@ -225,25 +272,7 @@ def sync(source, destination, dry_run):
     if all(entry.name == SNAP_MOUNT for entry in source.mountpoint.iterdir()):
         raise Error(f"{source.mountpoint} holds no files, refusing to sync onto '{destination.role}'")
 
-    command = ["sudo", "rsync", "--archive", "--human-readable", "--verbose", "--itemize-changes", "--delete"]
-    command += ["--dry-run"] if dry_run else []
-    command += [f"--exclude=/{SNAP_MOUNT}/", f"{source.mountpoint}/", f"{destination.mountpoint}/"]
-
-    changed, listing = False, False
-    with subprocess.Popen(command, text=True, stdout=subprocess.PIPE) as process:
-        for line in process.stdout:
-            print(line, end="")
-            entry = line.strip()
-            if entry.endswith("file list"):
-                listing = True
-            elif not entry:
-                listing = False
-            elif listing:
-                changed = True
-    if process.returncode != 0:
-        raise Error(f"rsync failed while mirroring '{source.role}' onto '{destination.role}'")
-
-    return changed
+    return rsync(source.mountpoint, destination.mountpoint, dry_run)
 
 
 def local_time(epoch):
@@ -253,11 +282,16 @@ def local_time(epoch):
 
 def snapshots(volume):
     """The volume's snapshots as (epoch, path) pairs, newest first."""
+    try:
+        entries = list(volume.snapdir.iterdir())
+    except OSError as error:
+        raise Error(f"cannot list the snapshots of '{volume.role}': {error}") from error
+
     found = []
-    for path in volume.snapdir.glob(f"{SNAP_PREFIX}_*"):
-        epoch = path.name.rpartition("_")[2]
-        if epoch.isdigit():
-            found.append((int(epoch), path))
+    for path in entries:
+        match = SNAP_PATTERN.fullmatch(path.name)
+        if match:
+            found.append((int(match[1]), path))
     return sorted(found, reverse=True)
 
 
@@ -265,6 +299,16 @@ def snapshot(volume, name):
     """Take a read-only snapshot of the files subvolume."""
     check_mount(volume, SUBVOL_SNAP)
     run("sudo", "btrfs", "subvolume", "snapshot", "-r", str(volume.mountpoint), str(volume.snapdir / name))
+
+
+def differs_from_snapshot(volume):
+    """True when the files differ from the latest snapshot, or there is none."""
+    check_mount(volume, SUBVOL_FILES)
+    check_mount(volume, SUBVOL_SNAP)
+    found = snapshots(volume)
+    if not found:
+        return True
+    return rsync(volume.mountpoint, found[0][1], dry_run=True, echo=False)
 
 
 def prune(volume, now):
@@ -277,10 +321,10 @@ def prune(volume, now):
         day, week = moment.strftime("%Y%m%d"), moment.strftime("%G-%V")
         age_days = (now - epoch) // 86400
 
-        if count <= KEEP_LATEST or (age_days <= KEEP_DAILY and day not in days):
+        if count <= KEEP_LATEST or (age_days < KEEP_DAILY and day not in days):
             days.add(day)
             weeks.add(week)
-        elif age_days // 7 <= KEEP_WEEKLY and week not in weeks:
+        elif age_days // 7 < KEEP_WEEKLY and week not in weeks:
             weeks.add(week)
         else:
             run("sudo", "btrfs", "subvolume", "delete", str(path))
@@ -303,7 +347,7 @@ def each_volume(roles, action, skip_missing=False):
 
 
 def mirror(destination, commit):
-    """Mirror main onto the destination, then snapshot and prune both volumes."""
+    """Mirror main onto the destination, then snapshot and prune each volume that changed."""
     roles = ("main", destination)
     volumes = [load_volume(role) for role in roles]
     for volume in volumes:
@@ -317,15 +361,20 @@ def mirror(destination, commit):
     if not commit:
         return
 
-    # An unchanged mirror matches the snapshots already taken, and a dry run
-    # wrote nothing, so neither has anything worth snapshotting.
-    if not changed:
-        print(f"{SCRIPT_NAME}: {destination} already matches main, no snapshot needed")
-        return
-
     now = int(time.time())
     name = f"{SNAP_PREFIX}_{local_time(now):%Y%m%d_%H%M%S}_{now}"
-    each_volume(roles, lambda volume: (snapshot(volume, name), prune(volume, now)))
+
+    # Each volume is judged against its own latest snapshot: an unchanged main
+    # mirrored onto a second destination is not snapshotted again, and a volume
+    # whose snapshot failed gets one on the next run.
+    def snapshot_if_changed(volume):
+        if (volume.role == destination and changed) or differs_from_snapshot(volume):
+            snapshot(volume, name)
+            prune(volume, now)
+        else:
+            print(f"{SCRIPT_NAME}: '{volume.role}' matches its latest snapshot, no snapshot needed")
+
+    each_volume(roles, snapshot_if_changed)
 
 
 def parse_arguments():
@@ -352,7 +401,9 @@ def parse_arguments():
         "target", nargs="?", default="all", choices=TARGETS, help="default: all, which skips volumes not configured"
     )
 
-    mirror_command = commands.add_parser("mirror", help="mirror main onto backup or external, then snapshot both")
+    mirror_command = commands.add_parser(
+        "mirror", help="mirror main onto backup or external, then snapshot each volume that changed"
+    )
     mirror_command.add_argument(
         "destination",
         nargs="?",

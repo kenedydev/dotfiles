@@ -133,20 +133,3 @@ export CRYPTFILES_MAIN_UUID=$(sudo blkid -s UUID -o value /dev/nvme0n1p1)
 ```
 
 The device path is derived from the UUID at each run, and a mapper backed by any other block is refused.
-
----
-
-## File names (`bin/checkname`)
-
-`checkname` reports, or renames, file and directory names that are off the lowercase snake_case convention. Only the paths given are checked, never what a directory holds.
-
-**Requires:** Python ≥ 3.9. Runs as your own user and touches nothing outside the paths given.
-
-### Setup
-
-Symlink it into a directory on your `PATH`, then run `checkname --help` for the convention, the options and the exit status:
-
-```bash
-mkdir -p ~/.local/bin
-ln -sf ~/dotfiles/bin/checkname ~/.local/bin/checkname
-```
